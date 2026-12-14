@@ -58,20 +58,23 @@ def prepare(model, corpus, threads):
         for name,mod in zip(('qkv','att','up','down'),[layer.attention.self.query, layer.attention.output.dense,layer.intermediate.dense,layer.output.dense]):
             hooks.append(mod.register_forward_pre_hook(collect(str(i)+name)))
     @torch.inference_mode()
-    def run(rows):
+    def run(rows,stem=None):
         out=[]
+        means=[]
         for row in rows:
             t=torch.tensor([row])
             h=net(input_ids=t).last_hidden_state.mean(1)
+            if stem:means.append(torch.nn.functional.normalize(h).numpy()[0])
             y=torch.nn.functional.linear(h,head['linear.weight'][:1024],head['linear.bias'][:1024])
             out.append(torch.nn.functional.normalize(y).numpy()[0])
+        if stem:np.stack(means).astype('<f4').tofile(stem+'.mean.fp32')
         return np.stack(out)
     run(cal)
     for hook in hooks: hook.remove()
     np.savez('stats.npz', **{k:torch.stack((s/n,(sq/n-(s/n)**2).clamp(min=0).sqrt(),mx)).numpy() for k,(n,s,sq,mx) in sums.items()})
     print('calibration finished',flush=True)
     for name,rows in [('short',short),('full',test)]:
-        y=run(rows)
+        y=run(rows,name)
         y.astype('<f4').tofile(name+'.fp32')
         print(name,y.shape,'mean norm',np.linalg.norm(y,axis=1).mean(),flush=True)
     for f in ['model.safetensors','2_Dense/model.safetensors','tokenizer.json']:

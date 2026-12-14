@@ -1,12 +1,14 @@
 """Offline HTTP gateway for one or more resident Yuan NUMA replicas."""
 import argparse
 import asyncio
-import base64
+import llama_api as llama
 import hashlib
 import json
 import math
 import re
 import signal
+import os
+import socket
 import struct
 import sys
 from http import HTTPStatus
@@ -15,8 +17,8 @@ from topology import plans
 from workdir import workdir
 from scheduler import Cache,Reject,Router
 
-MODEL='Yuan-embedding-2.0-zh'
-FLOATS=struct.Struct('<1024f')
+MODEL=llama.MODEL
+json_bytes=llama.json_bytes
 
 def options(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
@@ -29,6 +31,11 @@ def options(argv=None):
     p.add_argument('--inspect',action='store_true',help='print topology and exit without loading')
     p.add_argument('--host',default='127.0.0.1')
     p.add_argument('--port',type=int,default=8080)
+    p.add_argument('-a','--alias',default=MODEL,help='model name advertised to llama.cpp clients')
+    p.add_argument('--output-space',choices=('projected','gguf-mean'),default='gguf-mean',
+                   help='projected: official Dense prefix; gguf-mean: unprojected BERT mean')
+    p.add_argument('--legacy-embedding',action='store_true',
+                   help='return a flat single embedding object for old /embedding clients')
     p.add_argument('--batch-ms',type=float,default=2)
     p.add_argument('--max-batch',type=int,default=16)
     p.add_argument('--cache-mib',type=int,default=128)
@@ -47,9 +54,6 @@ def options(argv=None):
             and 0<a.timeout<86400 and 0<a.engine_timeout<86400 and math.isfinite(a.cache_ttl)):
         p.error('Invalid resource or time limit')
     return a
-
-def json_bytes(obj):
-    return json.dumps(obj,separators=(',',':'),allow_nan=False).encode()
 
 class Gateway:
     def __init__(self,args,configs):
@@ -71,53 +75,47 @@ class Gateway:
             ids=self.tok.encode(x)
         elif isinstance(x,list):
             digest=None
-            ids=x
-            if (not 2<=len(ids)<=512 or ids[0]!=101 or ids[-1]!=102 or
-                any(type(i) is not int or not 1<=i<21128 for i in ids)):
-                raise Reject(400,'Expected 2..512 non-padding Yuan IDs, including 101 and 102')
+            if not 1<=len(x)<=512 or any(type(i) is not int or not 1<=i<21128 for i in x):
+                raise Reject(400,'Expected non-padding Yuan token IDs')
+            ids=([101] if x[0]!=101 else [])+x+([102] if x[-1]!=102 else [])
+            if len(ids)>512:raise Reject(400,'At most 512 tokens including 101 and 102')
         else:raise Reject(400,'Expected strings or arrays of token IDs')
         packed=struct.pack('<'+str(len(ids)+1)+'H',len(ids),*ids)
         if digest is not None:self.tokens.save(digest,packed)
         return packed
 
-    async def embed(self,body):
-        if not isinstance(body,dict):raise Reject(400,'Expected a JSON object')
-        fmt=body.get('encoding_format','float')
-        if fmt not in ('float','base64'):raise Reject(400,'encoding_format must be float or base64')
-        if body.get('dimensions',1024)!=1024:raise Reject(400,'Only 1024 dimensions supported')
-        if body.get('model',MODEL) not in (MODEL,'IEITYuan/'+MODEL):
-            raise Reject(400,'Expected model '+MODEL)
-        x=body.get('input')
-        if isinstance(x,str) or (isinstance(x,list) and x and type(x[0]) is int):x=[x]
-        if not isinstance(x,list) or not x:raise Reject(400,'input must be nonempty')
-        if len(x)>self.args.max_items:raise Reject(413,'Too many input items')
+    async def embed(self,body,path='/v1/embeddings'):
+        items,style,fmt,model,norm=llama.parse(body,path,self.args)
         keys=[]
-        for i,item in enumerate(x):
+        for i,item in enumerate(items):
             if i and i%8==0:await asyncio.sleep(0)
-            keys.append(self.key(item))
+            key=self.key(llama.text_content(item))
+            # The raw bit is part of the queue and cache key, never the token count.
+            if norm==-1:key=key[:1]+bytes([key[1]|128])+key[2:]
+            keys.append(key)
         values=await self.router.submit(keys)
-        tokens=sum(len(k)//2-1 for k in keys)
         chunks=[]
-        for i,v in enumerate(values):
+        for i,value in enumerate(values):
             if i and i%8==0:await asyncio.sleep(0)
-            emb=base64.b64encode(v).decode() if fmt=='base64' else FLOATS.unpack(v)
-            chunks.append(json_bytes(dict(object='embedding',index=i,embedding=emb)))
-        prefix=json_bytes(dict(object='list',model=MODEL,usage=dict(prompt_tokens=tokens,total_tokens=tokens)))
-        return prefix[:-1]+b',"data":['+b','.join(chunks)+b']}'
+            chunks.append(llama.response_item(i,value,style,fmt,norm))
+        return llama.response(chunks,style,model,sum(len(k)//2-1 for k in keys))
 
     async def dispatch(self,method,path,body):
+        path=path.rstrip('/')
         if method=='GET':
-            if path=='/health':
+            if path in ('/health','/v1/health'):
                 health=self.router.health()
+                health['status']='ok' if health['ready'] else 'unavailable'
                 return (200 if health['ready'] else 503),json_bytes(health)
             if path=='/metrics':
                 stats=self.router.metrics()
                 stats.update(token_cache=self.tokens.stats(),connections=len(self.clients))
                 return 200,json_bytes(stats)
-            if path=='/v1/models':
-                return 200,json_bytes(dict(object='list',data=[dict(id=MODEL,object='model',owned_by='IEITYuan')]))
-        if method=='POST' and path=='/v1/embeddings':
-            return 200,await self.embed(json.loads(body.decode('utf-8')))
+            if path in ('/models','/v1/models'):
+                return 200,json_bytes(llama.models(self.args.alias))
+        if method=='POST':
+            if path in llama.ROUTES:return 200,await self.embed(json.loads(body.decode('utf-8')),path)
+            if path=='/tokenize':return 200,json_bytes(llama.tokenize(json.loads(body.decode('utf-8')),self.tok))
         raise Reject(404,'Unknown endpoint')
 
     async def request(self,reader,writer):
@@ -155,13 +153,13 @@ class Gateway:
                 try:
                     if busy:raise Reject(503,'Connection limit reached')
                     code,data,keep=await self.request(reader,writer)
-                except Reject as exc:code,data=exc.status,json_bytes({'error':{'message':str(exc)}})
+                except Reject as exc:code,data=exc.status,llama.error(exc.status,str(exc))
                 except (UnicodeError,ValueError,RecursionError,struct.error):
-                    code,data=400,json_bytes({'error':{'message':'Invalid request data'}})
+                    code,data=400,llama.error(400,'Invalid request data')
                 except (asyncio.IncompleteReadError,asyncio.TimeoutError,ConnectionError):break
                 except Exception as exc:
                     print('Request failed',type(exc).__name__,file=sys.stderr,flush=True)
-                    code,data=500,json_bytes({'error':{'message':'Internal error'}})
+                    code,data=500,llama.error(500,'Internal error')
                 keep=keep and _<999
                 connection='keep-alive' if keep else 'close'
                 header=(f'HTTP/1.1 {code} {HTTPStatus(code).phrase}\r\nContent-Type: application/json\r\n'
@@ -202,6 +200,12 @@ async def main(a):
         asyncio.get_running_loop().add_signal_handler(sig,stop.set)
     try:
         await gate.start()
+        # Announce readiness only after all replica bindings and the socket are live.
+        address=os.environ.get('NOTIFY_SOCKET')
+        if address:
+            if address.startswith('@'):address='\0'+address[1:]
+            with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as notify:
+                notify.sendto(b'READY=1',address)
         await stop.wait()
     finally:await gate.stop()
 

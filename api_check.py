@@ -69,6 +69,55 @@ class Client:
 def corpus(name):
     return [[int(x) for x in row.split()] for row in Path(name+'.ids').read_text().splitlines()]
 
+def reference(g,name):
+    return read(name+('.mean' if g.args.output_space=='gguf-mean' else '')+'.fp32')
+
+async def llama_checks(g,client,texts,rows,result):
+    def binary(v):return struct.pack('<1024f',*v)
+    model='old-yuan-Q8_0.gguf'
+    items=[texts[1],texts[0],texts[1]]
+    before=g.router.stats['computed_items']
+    old=g.args.legacy_embedding
+    g.args.legacy_embedding=False
+    for path in ('/embedding','/embeddings','/v1/embeddings'):
+        for field in ('input','content'):
+            data=await client.call(path,{field:items,'model':model})
+            if path=='/v1/embeddings' and field=='input':
+                require(data['model']==model and data['usage']['total_tokens']==len(rows[0])+2*len(rows[1]),'OAI metadata')
+                vectors=[binary(row['embedding']) for row in data['data']]
+            else:
+                require([r['index'] for r in data]==[0,1,2],'llama.cpp order')
+                vectors=[binary(r['embedding'][0]) for r in data]
+            require(vectors==[result[1],result[0],result[1]],'native and OpenAI vectors differ')
+    pieces=await client.call('/tokenize',dict(content=texts[0],with_pieces=True,add_special=True))
+    require([p['id'] for p in pieces['tokens']]==rows[0],'tokenize pieces')
+    plain=await client.call('/tokenize',dict(content=texts[0]))
+    require(await client.vectors(plain['tokens'])==[result[0]],'raw token ids')
+    g.args.legacy_embedding=True
+    legacy=await client.call('/embedding',dict(content=texts[0]))
+    require(binary(legacy['embedding'])==result[0],'old single-object format')
+    await client.call('/embedding',dict(content=items),400)
+    g.args.legacy_embedding=old
+    require(g.router.stats['computed_items']==before,'compatibility routes missed shared cache')
+    for norm in (0,1,2,3,-1):
+        key=dict(input=texts[0],embd_normalize=norm)
+        native=await client.call('/embeddings',key)
+        oai=await client.call(data=dict(**key,encoding_format='base64'))
+        vector=native[0]['embedding'][0]
+        require(binary(vector)==base64.b64decode(oai['data'][0]['embedding']),'encoding mismatch')
+        if norm==-1:
+            mag=math.sqrt(sum(x*x for x in vector))
+            require(abs(mag-1)>.01 and max(abs(a/mag-b) for a,b in zip(vector,struct.unpack('<1024f',result[0])))<1e-6,'raw vector')
+        elif norm==0:require(abs(max(map(abs,vector))-32760)<.01,'max normalization')
+        else:require(abs(sum(abs(x)**norm for x in vector)-1)<1e-5,'p-norm')
+    require(await client.vectors(texts[0])==[result[0]],'raw result polluted L2 cache')
+    for body in ({},{'content':[]},{'input':'x','embd_normalize':-2},{'content':'x','encoding_format':'binary'}):
+        err=await client.call('/embeddings',body,400)
+        require(err['error']['code']==400,'error envelope')
+    require((await client.call('/v1/health'))['status']=='ok','llama health')
+    require((await client.call('/models'))['data'][0]['id']==g.args.alias,'model alias')
+    print('PASS llama.cpp embeddings, OpenAI, legacy, normalization, alias, tokenization, shared cache',g.args.output_space)
+
 async def verify(g,client):
     r=g.router
     rows=corpus('short')
@@ -76,13 +125,14 @@ async def verify(g,client):
     result=await client.vectors(texts)
     require(len(result)==16,'short output count')
     vectors=[struct.unpack('<1024f',v) for v in result]
-    scores=measure(read('short.fp32'),vectors,True)
+    scores=measure(reference(g,'short'),vectors,True)
     require(passes(scores),'reference mismatch')
     print('Short quality',json.dumps(scores))
     require(await client.vectors([rows[2],rows[0],rows[2]])==[result[2],result[0],result[2]],'cache order')
     f=await client.call(data=dict(input=texts[0]))
     require(struct.pack('<1024f',*f['data'][0]['embedding'])==result[0],'float serialization')
     require(r.stats['computed_items']==16 and r.stats['cache_hits']==3,'cached request recomputed')
+    await llama_checks(g,client,texts,rows,result)
     # All callers share the same in-flight work.
     n=r.stats['computed_items']
     answers=await asyncio.gather(*(client.vectors('并发去重测试') for _ in range(16)))
@@ -171,7 +221,8 @@ async def benchmark(g,client):
                 for m in ('array','concurrent')}
         summary[label]=dict(**values,ratio=values['concurrent']/values['array'])
         if label=='full_512':
-            scores=measure(read('full.fp32'),[struct.unpack('<1024f',v) for v in reference])
+            scores=measure(read('full.mean.fp32' if g.args.output_space=='gguf-mean' else 'full.fp32'),
+                           [struct.unpack('<1024f',v) for v in reference])
             require(passes(scores),'full-length quality regression')
             print('Full quality',json.dumps(scores))
     # Separate cache pass, excluded from the throughput comparison.

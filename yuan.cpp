@@ -62,13 +62,18 @@ static int number(const string& s,int lo,int hi){
 int main(int argc,char**argv)try{
     string path="yuan.q8",input="full.ids",output,trace;
     int workers=1,threads=1,repeat=1,warmup=0,width=4096,node=-1;
-    bool full=false,streaming=false;Params cfg;
+    bool full=false,streaming=false,mean_only=true;Params cfg;
     vector<int> requested;
     for(int i=1;i<argc;i++){
         string key=argv[i];
         auto value=[&](){require(++i<argc,"missing "+key);return string(argv[i]);};
         if(key=="--test")return selftest();
         else if(key=="--stream")streaming=true;
+        else if(key=="--output-space"){
+            string space=value();
+            require(space=="projected"||space=="gguf-mean","invalid output space");
+            mean_only=space=="gguf-mean";
+        }
         else if(key=="--cpus"){
             istringstream list(value());
             for(string s;getline(list,s,',');)requested.push_back(number(s,0,CPU_SETSIZE-1));
@@ -117,6 +122,7 @@ int main(int argc,char**argv)try{
     }
     pin(cpus[0]);
     Model net(path,width);
+    net.mean_only=mean_only;
     if(streaming)return serve_stream(net,cpus,workers,threads,cfg,node);
     vector<vector<int>> rows;
     ifstream fin(input);require(bool(fin),"cannot open input ids");

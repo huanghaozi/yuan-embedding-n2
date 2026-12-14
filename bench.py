@@ -37,10 +37,10 @@ def system_info(node):
 def params(binary,w,t,pv=8,block=64,kc=0):
     return dict(binary=binary,workers=w,threads=t,pv=pv,block=block,kc=kc)
 
-def command(config,node):
+def command(config,node,space):
     exe=config['binary']
     check(exe in ('yuan-n2','yuan-hybrid','yuan-arm'),'Unknown binary')
-    cmd=['./'+exe]
+    cmd=['./'+exe,'--output-space',space]
     if node>=0:cmd+=['--node',str(node)]
     for key in ['workers','threads','pv','block','kc']:
         cmd.extend(['--'+key,str(int(config[key]))])
@@ -61,6 +61,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('mode',choices=['check','tune','encode'])
     p.add_argument('--node',type=int,default=0)
+    p.add_argument('--output-space',choices=('projected','gguf-mean'),default='gguf-mean')
     p.add_argument('--local',action='store_true',help='tablet functional tests, no NUMA claims')
     p.add_argument('--ids',type=Path)
     p.add_argument('--text',type=Path,help='UTF-8, one request per physical line')
@@ -82,7 +83,8 @@ def main():
               'Pass --ids input.ids or --text input.txt and --out output.bin')
         check(not a.out.exists(),'Output already exists.')
         best=a.config or Path(f'best-node{node}.json')
-        conf=json.loads(best.read_text())['config'] if best.is_file() else params(bins[0],cores,1,15)
+        default_pv=8 if a.output_space=='gguf-mean' else 15
+        conf=json.loads(best.read_text())['config'] if best.is_file() else params(bins[0],cores,1,default_pv)
         check(not a.config or best.is_file(),'Config not found')
         check(conf['binary'] in bins,'Selected binary is not supported on this CPU')
         with tempfile.TemporaryDirectory(dir=workdir()) as work:
@@ -91,7 +93,7 @@ def main():
                 from text_ids import convert
                 ids=Path(work)/'input.ids'
                 convert(a.text,ids)
-            subprocess.run(command(conf,node)+['--ids',str(ids),'--out',str(a.out)],check=True)
+            subprocess.run(command(conf,node,a.output_space)+['--ids',str(ids),'--out',str(a.out)],check=True)
         return
 
     folder=workdir()/(time.strftime('results-%Y%m%d-%H%M%S')+f'-{os.getpid()}')
@@ -108,7 +110,7 @@ def main():
         idx=len(records)
         vec=folder/'current.bin'
         trace=folder/f'{idx:03d}.csv'
-        cmd=command(conf,node)+['--ids','short.ids' if short else 'full.ids',
+        cmd=command(conf,node,a.output_space)+['--ids','short.ids' if short else 'full.ids',
              '--warmup','0' if short else '1','--repeat',str(rep),'--trace',str(trace)]
         if not short:cmd+=['--full']
         if save:cmd+=['--out',str(vec)]
@@ -136,9 +138,9 @@ def main():
         check(row['n']==(16 if short else nfull)*rep,'invalid request count')
         if not short:check(row['tokens']==512*row['n'],'invalid token count')
         check(row['cpus']==info['cpu_ids'][:conf['threads']*conf['workers']],'CPU mismatch')
-        row.update(config=conf,stage=stage,trace=trace.name)
+        row.update(config=conf,stage=stage,trace=trace.name,output_space=a.output_space)
         if save:
-            ref=read('short.fp32' if short else 'full.fp32')
+            ref=read(('short' if short else 'full')+('.mean' if a.output_space=='gguf-mean' else '')+'.fp32')
             actual=read(vec)
             check(len(actual)==len(ref)*rep,'wrong output shape')
             for i in range(1,rep):
@@ -193,7 +195,7 @@ def main():
     for c in finalists:
         group=[r for r in finals if r['config']==c]
         med=statistics.median(r['rps'] for r in group)
-        summary.append(dict(config=c,node=node,median_rps=med,median_tok_s=med*512,
+        summary.append(dict(config=c,node=node,output_space=a.output_space,median_rps=med,median_tok_s=med*512,
             rps=[r['rps'] for r in group],p95_ms=[r['p95_ms'] for r in group],
             count_per_round=group[0]['n'],quality=group[0]['quality']))
     summary.sort(key=lambda r:-r['median_rps'])

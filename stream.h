@@ -3,6 +3,7 @@
 
 // Private little-endian stdin/stdout transport. One frame goes to one team.
 // Read: u32 ticket, u32 count, repeated [u16 length, u16 token_ids[length]].
+// Bit 15 of length requests unnormalized projection output for this item.
 // Write: u32 ticket, u32 count, followed by count * 1024 fp32.
 // The input lock is released before inference. Teams can finish out of order.
 struct Packet {
@@ -19,14 +20,17 @@ struct Packet {
         int base=0;
         for(unsigned i=0;i<header[1];++i){
             uint16_t len,buffer[MAXLEN];
-            if(fread(&len,2,1,stdin)!=1||len<2||len>MAXLEN||base+len>MAXLEN||
+            if(fread(&len,2,1,stdin)!=1)throw runtime_error("missing length");
+            bool raw=(len&0x8000)!=0;
+            len&=0x7fff;
+            if(len<2||len>MAXLEN||base+len>MAXLEN||
                fread(buffer,2,len,stdin)!=len||buffer[0]!=101||buffer[len-1]!=102)
                 throw runtime_error("invalid job input");
             for(int j=0;j<len;++j){
                 if(buffer[j]<1||buffer[j]>=V)throw runtime_error("bad token");
                 ids[base+j]=buffer[j];
             }
-            spans[i]={ids+base,len,base};
+            spans[i]={ids+base,len,base,raw};
             base+=spans[i].padded();
         }
         return true;

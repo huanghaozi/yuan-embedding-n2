@@ -1,0 +1,28 @@
+[Unit]
+Description=Yuan Q8 embedding gateway for ARM64 NUMA servers
+After=network.target
+RequiresMountsFor=/opt/yuan-n2 /storage/tmp
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=yuan-n2
+Group=yuan-n2
+WorkingDirectory=/opt/yuan-n2
+Environment=YUAN_HOST=127.0.0.1 YUAN_PORT=8080 YUAN_NODES=auto YUAN_ALIAS=Yuan-embedding-2.0-zh YUAN_OPTIONS=
+Environment=YUAN_OUTPUT_SPACE=gguf-mean
+Environment=YUAN_WORKDIR=/storage/tmp/yuan-n2 TMPDIR=/storage/tmp/yuan-n2 TEMP=/storage/tmp/yuan-n2 TMP=/storage/tmp/yuan-n2
+EnvironmentFile=-/etc/default/yuan-n2
+ExecStart=/bin/bash /opt/yuan-n2/n2.sh serve --host ${YUAN_HOST} --port ${YUAN_PORT} --nodes ${YUAN_NODES} --alias ${YUAN_ALIAS} --output-space ${YUAN_OUTPUT_SPACE} $YUAN_OPTIONS
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=180s
+TimeoutStopSec=30s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+InaccessiblePaths=-/tmp
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

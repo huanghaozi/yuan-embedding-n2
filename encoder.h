@@ -84,6 +84,7 @@ struct Model{
     Norm embed;
     Layer layers[L];
     int width;
+    bool mean_only=false;
     Model(const string& path,int w):mem(path),width(w){
         wordscale=mem.get(V); word=mem.get<int8_t>(V*D);
         pos=mem.get(MAXLEN*D);embed.load(mem);
@@ -96,18 +97,27 @@ struct Model{
         for(int j=0;j<D;j++)y[j]=word[id*D+j]*s+pos[i*D+j];
         embed.apply(y);
     }
-    void finish(const float* x,int len,float* out)const{
+    void finish(const float* x,int len,float* out,bool raw)const{
         alignas(64) float pooled[D]={};
         for(int i=0;i<len;i++)for(int j=0;j<D;j++)pooled[j]+=x[i*D+j];
         for(auto &v:pooled)v/=len;
         double ss=0;
-        for(int i=0;i<D;i++){
-            F acc=f4(0);
-            for(int j=0;j<D;j+=4)acc=vfmaq_f32(acc,ld(proj+i*D+j),ld(pooled+j));
-            out[i]=vaddvq_f32(acc)+bias[i];
-            ss+=double(out[i])*out[i];
+        // The Yuan BERT GGUF has mean pooling but no Sentence Transformers Dense head.
+        if(mean_only){
+            for(int i=0;i<D;i++){
+                out[i]=pooled[i];
+                ss+=double(out[i])*out[i];
+            }
+        }else{
+            for(int i=0;i<D;i++){
+                F acc=f4(0);
+                for(int j=0;j<D;j+=4)acc=vfmaq_f32(acc,ld(proj+i*D+j),ld(pooled+j));
+                out[i]=vaddvq_f32(acc)+bias[i];
+                ss+=double(out[i])*out[i];
+            }
         }
         if(!(ss>0 && ss<1e30))throw runtime_error("invalid embedding");
+        if(raw)return; // llama.cpp embd_normalize=-1 returns the actual projection
         float norm=1./sqrt(ss);
         for(int i=0;i<D;i++)out[i]*=norm;
     }
@@ -179,6 +189,7 @@ struct Scratch{
 struct Span {
     const int* ids;
     int len,base;
+    bool raw=false;
     int padded()const{return (len+7)/8*8;}
 };
 struct Group{
@@ -237,7 +248,7 @@ struct Group{
         }
         wait();
         for(int z=tid;z<count;z+=threads)
-            model.finish(x.data()+spans[z].base*D,spans[z].len,out+z*D);
+            model.finish(x.data()+spans[z].base*D,spans[z].len,out+z*D,spans[z].raw);
         wait();
     }
 };

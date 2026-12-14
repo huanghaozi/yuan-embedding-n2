@@ -10,8 +10,9 @@ ROOT = Path(__file__).resolve().parent
 NAME = 'yuan-n2-q8-1024-gateway'
 # Deliberately exclude local tuning logs, databases and calibration statistics.
 FILES = """bench.py quality.py text_ids.py n2.sh workdir.py
-GATEWAY.md gateway.py scheduler.py topology.py api_check.py stream.h
-short.ids short.fp32 full.ids full.fp32 sample.ids pairs.txt tokenizer.json
+GATEWAY.md gateway.py scheduler.py topology.py api_check.py stream.h llama_api.py
+yuan-n2.service yuan-n2.default install-service.sh
+short.ids short.fp32 full.ids full.fp32 short.mean.fp32 full.mean.fp32 sample.ids pairs.txt tokenizer.json
 attention.h kernels.h encoder.h yuan.cpp build.sh pack.py prepare.py fixtures.py package.py
 LICENSE-APACHE-2.0.txt MODEL_CARD.md README.md SOURCE.txt""".split()
 BINS = ['yuan-arm', 'yuan-hybrid', 'yuan-n2']

@@ -1,6 +1,10 @@
 # Yuan 中文向量推理引擎 · Neoverse N2
 
-[下载完整离线包和校验文件](https://github.com/huanghaozi/yuan-embedding-n2/releases/tag/v1.0.0) · [Hugging Face Q8 权重](https://huggingface.co/huanghaozi/Yuan-embedding-2.0-zh-Q8-N2) · [部署及 API](./GATEWAY.md) · [上游模型](https://huggingface.co/IEITYuan/Yuan-embedding-2.0-zh)
+**v1.1.0 默认使用 `gguf-mean`。** 适用于之前通过 llama.cpp 使用 `yuan-embedding-2.0-zh-q8_0.gguf` 且采用 mean 池化的向量库。若库由本引擎 v1.0.0 创建，升级时请用 `bash n2.sh serve --output-space projected`，或在服务配置中设置 `YUAN_OUTPUT_SPACE=projected`。查询与文档必须使用同一输出空间。
+
+[Debian 12 服务安装与 llama.cpp 迁移](./GATEWAY.md) · 部署完成后用 `curl http://127.0.0.1:8080/health` 查看 `output_space`。
+
+[下载完整离线包和校验文件](https://github.com/huanghaozi/yuan-embedding-n2/releases/tag/v1.1.0) · [Hugging Face Q8 权重](https://huggingface.co/huanghaozi/Yuan-embedding-2.0-zh-Q8-N2) · [部署及 API](./GATEWAY.md) · [上游模型](https://huggingface.co/IEITYuan/Yuan-embedding-2.0-zh)
 
 为 Linux ARM64 上的中文检索提供 **1024 维、最长 512 token** 的向量推理。C++ 实现 W8A8 线性层、SVE2 / I8MM 内核和分块注意力。网关自动识别可用 NUMA 节点，每个节点加载一份权重，绑定计算线程和内存。单条并发请求与数组请求进入同一调度器，支持跨请求合批、重复输入合并、内存缓存和故障恢复。
 
@@ -53,11 +57,11 @@ bash n2.sh serve --nodes 0
 ~~~bash
 # 每个 UTF-8 文本行对应一个请求，输出路径须尚不存在
 bash n2.sh encode --node 0 --text pairs.txt --out pairs.f32
-python3 quality.py short.fp32 pairs.f32 --pairs
+python3 quality.py short.mean.fp32 pairs.f32 --pairs
 
 # 如果已有 ID 文件，每行含 101 和 102，空格分隔，无 padding
 bash n2.sh encode --node 0 --ids full.ids --out docs.f32
-python3 quality.py full.fp32 docs.f32
+python3 quality.py full.mean.fp32 docs.f32
 ~~~
 
 所有相对路径按解压目录解释。输出为小端 FP32 原始数组，每行 1024 个浮点数，占 4096 字节，顺序与输入相同。读取可用 `numpy.fromfile('docs.f32', '<f4').reshape(-1, 1024)`。文本模式对每行使用随包 WordPiece 词表，截取前 510 个正文 token 后加 [CLS] 与 [SEP]，包括空行。程序不做滑窗切片，不支持手工 [PAD]。特殊 Unicode 或需要严格对齐时，可以用官方分词器先生成 ID 文件。
@@ -70,8 +74,8 @@ python3 prepare.py --text pairs.txt --ids new.ids
 ## 测试口径
 
 * 公开测试集有 24 条不同的 512-token 合成中文长输入，覆盖图书馆、博物馆和植物园，另有 8 组短检索问答。该小样本只供回归和选参，建议在业务数据上另测检索质量。
-* 1024 维指最后一层对所有有效 token 求均值，再取官方 1024→1792 带偏置投影矩阵的前 1024 行，最后做 L2 归一化。相似度用点积。文档库和查询需保持相同输出规范。原有 1792 维向量可截取前 1024 项再归一化，直接取池化层得到的旧向量需要重新编码。
-* 计时覆盖已装载模型从 token ID 到归一化向量。每个执行组先预热一次，所有线程同时放行，从放行到最后一个请求完成计算总吞吐。包含分发、嵌入查表、全部 24 层、池化、输出投影和归一化。排除文件读写、建线程、分词、网络和排队。p50/p95 是单请求计算耗时。每次重复重新做全量前向，不缓存向量。`tok_s = 512 × rps`。
+* 默认 gguf-mean 对最后一层有效位置取均值，随后做 L2 归一化。projected 在均值后加上官方 1024→1792 带偏置投影的前 1024 行，再归一化。两种模式均可用于 serve、check、tune、encode、api-test 和 api-bench。测试使用各自对应的 FP32 参考，默认使用 *.mean.fp32，投影模式用 short.fp32 和 full.fp32。
+* 计时覆盖已装载模型从 token ID 到归一化向量。每个执行组先预热一次，所有线程同时放行，从放行到最后一个请求完成计算总吞吐。包含分发、嵌入查表、全部 24 层、池化、可选输出投影和归一化。排除文件读写、建线程、分词、网络和排队。p50/p95 是单请求计算耗时。每次重复重新做全量前向，不缓存向量。`tok_s = 512 × rps`。
 * 数值筛选用独立的 FP32 参考。自动选参要求长短两集合中每个向量余弦 ≥ 0.995、任意两条向量的相似度绝对误差 ≤ 0.02、短检索无参考命中丢失。此为本包使用的筛选标准，可在 quality.py 核对。调优不自动裁剪 FFN。
 * 16 核筛选 16×1、8×2、4×4、2×8、1×16，前者为并发组数，后者为每组线程数。按允许 CPU 数自动缩减，`--cores` 指定上限。先按内核与注意力模式筛选，再对快的两组尝试 32/64/128 行分块和 K=512/1024 或不分块。取复筛前两项，并始终保留并发初筛第一名，共 2 到 3 项交替复测，每项默认 3 轮，每轮 24×4=96 个满长请求。可指定 `--rounds 5 --repeat 8` 增加样本。结果是已测组合中的最高中位数，不能保证全局最优。
 * `yuan-n2` 使用 SVE 的整数矩阵指令，需要 svei8mm。`yuan-hybrid` 用 NEON I8MM 做矩阵乘法，保留 SVE2 窄化与 SVE 指数计算。虚拟机未暴露 svei8mm 时只跑后者。`yuan-arm` 是平板用 NEON I8MM 路径。入口脚本设置 SVE 向量长度 128 位，避免在宽向量机器上直接调用定宽二进制。
@@ -86,9 +90,23 @@ python3 prepare.py --text pairs.txt --ids new.ids
 4. 并发组共享只读模型和任务队列，各自独立工作区。组内线程按 token 分片，在注意力处按头分配，前馈残差保持在线程本地。每个线程绑定一个 CPU。模型先绑定内存策略，再读入匿名缓冲，避免直接依赖跨节点文件映射。
 5. 另有实验性 FFN 通道裁剪，按激活标准差与对应输出列范数乘积排序，并补偿省略通道的均值。底层可执行文件支持 `--ff 4096|3840|3584|3072|2560`。裁剪会损失精度，默认关闭。
 
-## 样本验证
+## 兼容性验证
 
-一加平板在 Linux ARM64 环境运行 NEON I8MM 版本，以两个 CPU 分组模拟两实例。默认 PV8 在长样本上的最小 FP32 对照余弦为 0.99870，短样本 8 个查询均命中对应文档。PV8、PV15 和 PV16 均通过上述阈值。平板无法验证实际 N2 内存放置和 SVE2 吞吐，请在目标机用 `tune`、`api-bench` 和 `/health` 确认。
+用本地 llama-server b12676 和 [Yuan Q8_0 GGUF](https://huggingface.co/namemane/Yuan-embedding-2.0-zh-Q8_0-GGUF) 的默认 mean 池化作对照。该 GGUF 的 SHA-256 为 `3499f9a3a36c06b4f46dcbbf3f0d92c048a5675ba62fd4fb7d831fd78f0945af`，含 BERT 编码器，不含原模型的 2_Dense 投影。16 条短文本两侧分词一致。单看 1024 维长度无法判断两个向量库是否兼容。
+
+[DuRetrieval](https://huggingface.co/datasets/C-MTEB/DuRetrieval) 抽样实验使用[开发集相关性标注](https://huggingface.co/datasets/C-MTEB/DuRetrieval-qrels)。固定种子 42 抽 200 个查询，每个抽一个相关文档，再按字符二元组重叠选一个未标为相关的候选，合并去重后得到 359 个文档。对这个小候选集做单位向量点积检索。一加平板使用 PV8，投影对照在同一批未归一化均值上应用官方投影权重和偏置后重新归一化。
+
+| 文档库 | 查询端 | 首位命中 / 200 | 前十命中 / 200 |
+|---|---|---:|---:|
+| llama.cpp | llama.cpp | 195 | 200 |
+| llama.cpp | gguf-mean | 195 | 200 |
+| llama.cpp | projected | 1 | 9 |
+| gguf-mean | gguf-mean | 195 | 200 |
+| projected | projected | 194 | 199 |
+
+559 个文本以相同 ID 输入 llama.cpp 和 gguf-mean，平均余弦 0.998965，最低 0.996194。这里的检索对比仅适用于该候选子集，不能当作全量 C-MTEB 成绩。两种输出各自建库的差距很小，迁移应优先匹配已有库。
+
+平板上用两个 CPU 分组运行 NEON I8MM 引擎，核对了 llama.cpp 原生、旧式单对象和 OpenAI 端点、归一化、缓存、合批和进程恢复。另在 QEMU 的 Debian 12 ARM64 双 NUMA 虚拟机上实测 systemd 服务，两个实例均通过 CPU 亲和性与内存策略检查。实际 N2 吞吐仍需在目标服务器测定。
 
 ## 从源码构建
 

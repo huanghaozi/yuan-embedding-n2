@@ -72,7 +72,8 @@ class Worker:
 
     async def start(self):
         p=self.plan
-        cmd=['./'+p['binary'],'--stream','--cpus',','.join(map(str,p['cpus']))]
+        cmd=['./'+p['binary'],'--stream','--cpus',','.join(map(str,p['cpus'])),
+             '--output-space',self.router.args.output_space]
         for k in ('workers','threads','pv','block','kc','node'):
             if k=='node' and p[k]<0:continue
             cmd.extend(('--'+k,str(p[k])))
@@ -204,7 +205,8 @@ class Router:
             if not it.future.done():it.future.set_result(None)
 
     def health(self):
-        return dict(ready=any(w.online for w in self.engines),
+        return dict(output_space=self.args.output_space,model=self.args.alias,
+                    ready=any(w.online for w in self.engines),
                     all_ready=all(w.online for w in self.engines),
                     engines=[w.snapshot() for w in self.engines])
     def metrics(self):

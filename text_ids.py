@@ -41,18 +41,22 @@ class WordPiece:
             else:return [100]
         return codes
 
-    def encode(self,text):
-        result=[101]
-        for part in self.sep.split(text.strip()):
-            if part in self.special:
+    def tokenize(self,text,parse_special=True,limit=None):
+        result=[]
+        parts=self.sep.split(text.strip()) if parse_special else [text.strip()]
+        for part in parts:
+            if parse_special and part in self.special:
                 if part=='[PAD]':raise ValueError('omit manual [PAD] tokens')
                 result.append(self.special[part])
             else:
                 for word in self.words(part):
                     result.extend(self.pieces(word))
-                    if len(result)>=511:break
-            if len(result)>=511:break
-        return result[:511]+[102]
+                    if limit is not None and len(result)>=limit:break
+            if limit is not None and len(result)>=limit:break
+        return result[:limit]
+
+    def encode(self,text):
+        return [101]+self.tokenize(text,limit=510)+[102]
 
 def convert(src,dst):
     tok=WordPiece()

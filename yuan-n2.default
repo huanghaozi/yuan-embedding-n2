@@ -1,0 +1,9 @@
+# /etc/default/yuan-n2 — read by systemd. Restart yuan-n2 after edits.
+YUAN_HOST=127.0.0.1
+YUAN_PORT=8080
+YUAN_NODES=auto
+YUAN_ALIAS=Yuan-embedding-2.0-zh
+# For an existing llama.cpp Yuan BERT Q8_0 mean-pooled index use gguf-mean.
+YUAN_OUTPUT_SPACE=gguf-mean
+# Example: YUAN_OPTIONS="--legacy-embedding --cache-mib 256 --batch-ms 2"
+YUAN_OPTIONS=""
