@@ -1,0 +1,13 @@
+model.safetensors 740b6bc960b37b80eb192c858e8e16efe599ef909a2d9864b4b7e0469984050f
+2_Dense/model.safetensors 1bc36494c57e541f1bf2459387e2f8c64c4c91421b09efba6325db2654b6207b
+tokenizer.json 1c4fe7bd360d7b758ab46c2ea7dd6aaa707e719bea05280293aea4a737b50438
+
+Source: IEITYuan/Yuan-embedding-2.0-zh local safetensors
+Transform: signed 8-bit channel quantization and prepacking, 1024 projected dimensions.
+FP32 validation environment:
+numpy 2.5.5
+torch 2.15.0+cpu
+transformers 5.28.0.dev0
+safetensors 0.8.0
+tokenizers 0.23.3
+GCC 14.2.0 Debian 14.2.0-19 (Linux AArch64)
